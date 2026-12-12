@@ -810,6 +810,7 @@ window.__ModuleLoader__.load({
         const now = useClock(expanded ? CLOCK_MS : 0)
         const lastGoodRef = React.useRef(undefined)
         const keySourceRef = React.useRef(undefined)
+        const keyInfoRef = React.useRef(null)
         const refreshRef = React.useRef(() => {})
         const rootRef = React.useRef(null)
         const summaryRef = React.useRef(null)
@@ -833,10 +834,12 @@ window.__ModuleLoader__.load({
               if (!alive) return
               lastGoodRef.current = value
               setSnapshot({ status: 'ready', value })
-              // The usage payload already names the key source, so the dedicated
-              // key query only runs when that source actually changed.
-              if (value?.keySource !== undefined && value.keySource !== keySourceRef.current) {
-                keySourceRef.current = value.keySource
+              // The usage payload already names the key source, so the key query runs
+              // only when that source changed — or when it never succeeded. Marking the
+              // source before the query returned used to turn one failed call into a
+              // permanently stale "not configured" row.
+              const neverRead = keyInfoRef.current === null
+              if (value?.keySource !== undefined && (neverRead || value.keySource !== keySourceRef.current)) {
                 void loadKey()
               }
             } catch (error) {
@@ -858,10 +861,14 @@ window.__ModuleLoader__.load({
             try {
               const value = await callHost('key', {})
               if (!alive) return
+              // Record the source only once the answer arrived, so a failure keeps
+              // the retry condition true.
               keySourceRef.current = value?.source ?? undefined
+              keyInfoRef.current = value
               setKeyInfo(value)
             } catch {
-              if (alive) setKeyInfo(null)
+              // Keep the last known key state: a transient failure must not claim
+              // the key is missing, and the next poll tries again.
             }
           }
 

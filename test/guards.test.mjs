@@ -100,6 +100,10 @@ check('the active key is cleared from the footer', client.includes("callHost('cl
 check('every listed key has a remove control', client.includes("className: 'ocg-menu-del'") && client.includes('async (id) =>'))
 check('removal is a two-step action', client.includes('if (deletingId !== id)'))
 check('the footer clear is labelled as removing the active key', client.includes('panel.clearKey'))
+check('a failed key query is retried', client.includes('const neverRead = keyInfoRef.current === null'))
+check('the key source is recorded only after a successful read',
+  /keySourceRef\.current = value\?\.source[\s\S]{0,120}keyInfoRef\.current = value/.test(client))
+check('a transient key failure keeps the last state', !/catch \{\s*if \(alive\) setKeyInfo\(null\)/.test(client))
 check('the strip draws the OpenCode mark', client.includes("d: 'M384 416H128V96H384V416ZM320 160H192V352H320V160Z'") && css.includes('.ocg-logo {'))
 check('the mark follows the status tone', css.includes('.ocg-logo[data-tone="warn"]') && css.includes('.ocg-logo[data-tone="error"]'))
 check('the strip draws no chevron', !client.includes('ocg-chevron') && !client.includes('▸'))
