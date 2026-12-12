@@ -22,7 +22,8 @@ window.__ModuleLoader__.load({
     const useIsomorphicEffect = React.useLayoutEffect ?? React.useEffect
 
     const NS = 'opencode-go-usage'
-    const CHANNEL = '/opencode-go-usage'
+    /** The Host route, document-relative: `api/...` resolves in the Web page and in the Desktop shell alike. */
+    const CHANNEL = '/api/opencode-go-usage'
     const WINDOW_ORDER = ['rolling', 'weekly', 'monthly']
     const POLL_MS = 60_000
     const UPDATE_POLL_MS = 10 * 60_000
@@ -626,13 +627,13 @@ window.__ModuleLoader__.load({
      * shell (which forwards `dsh-app://app/<path>` to its owned Host) both reach it.
      */
     async function callHost(endpoint, payload) {
-      const target = `${CHANNEL.replace(/^\//, '')}/${endpoint}`
+      const target = CHANNEL.replace(/^\//, '')
       let response
       try {
         response = await fetch(target, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload ?? {}),
+          body: JSON.stringify({ endpoint, ...payload }),
         })
       } catch (error) {
         throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'transport' })

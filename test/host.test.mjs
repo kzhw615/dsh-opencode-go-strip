@@ -73,15 +73,16 @@ function makeStore() {
 }
 const savedItems = (store) => store.records.get(KEYS)?.payload?.items ?? []
 
-function makeHost({ credentials, admit = () => ({ peer: {} }), fetchImpl = fakeFetch } = {}) {
+function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
   const registered = []
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },
     get(name) {
-      if (name === 'webServer') {
-        return { protocol: 'http:', port: 0, register(route) { registered.push(route); return () => {} } }
+      if (name === 'connection') {
+        // Connection's shared `/api` channel: the exact route is registered here
+        // and reached only after Connection admitted the owner Peer.
+        return { fetch: { register(route) { registered.push(route); return () => {} } } }
       }
-      if (name === 'connection') return { admit }
       if (name === 'credentials') return credentials
       return undefined
     },
@@ -97,22 +98,34 @@ function makeHost({ credentials, admit = () => ({ peer: {} }), fetchImpl = fakeF
   return { route: registered[0] }
 }
 
-async function call(host, path, { method = 'POST', body = '{}' } = {}) {
-  const response = { status: 0, headers: {}, body: '' }
-  const res = {
-    writeHead(status, extra) { response.status = status; Object.assign(response.headers, extra ?? {}) },
-    end(chunk) { if (chunk !== undefined) response.body += chunk },
+/** Drive the registered exact route the way Connection's shared handler does. */
+async function call(host, path, { body = '{}' } = {}) {
+  const endpoint = path.split('/').filter(Boolean).at(-1) ?? ''
+  let fields = {}
+  try {
+    const parsed = JSON.parse(body)
+    if (parsed !== null && typeof parsed === 'object') fields = parsed
+  } catch {
+    // A malformed body is forwarded verbatim so the handler's own refusal is exercised.
+    const response = await host.route.fetch(new Request(`http://127.0.0.1${host.route.path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    }))
+    const text = await response.text()
+    let json
+    try { json = JSON.parse(text) } catch { json = undefined }
+    return { status: response.status, headers: { 'cache-control': response.headers.get('cache-control') }, body: text, json }
   }
-  const req = {
-    method,
-    url: path,
-    headers: { host: '127.0.0.1:0' },
-    async *[Symbol.asyncIterator]() { yield Buffer.from(body) },
-  }
-  await host.route.handler(req, res)
+  const response = await host.route.fetch(new Request(`http://127.0.0.1${host.route.path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ endpoint, ...fields }),
+  }))
+  const text = await response.text()
   let json
-  try { json = JSON.parse(response.body) } catch { json = undefined }
-  return { ...response, json }
+  try { json = JSON.parse(text) } catch { json = undefined }
+  return { status: response.status, headers: { 'cache-control': response.headers.get('cache-control') }, body: text, json }
 }
 
 const home = await mkdtemp(join(tmpdir(), 'ocg-test-'))
@@ -122,14 +135,11 @@ process.env.OPENCODE_GO_API_KEY = SECRET
 
 // ---- route shape and fences -------------------------------------------------
 const host = makeHost()
-check('registers one prefix route', host.route !== undefined && host.route.kind === 'prefix', String(host.route?.kind))
-check('route path is the package channel', host.route?.path === '/opencode-go-usage', host.route?.path)
-
-const denied = makeHost({ admit: () => ({ rejection: 401 }) })
-check('unauthenticated call rejected', (await call(denied, '/opencode-go-usage/usage')).status === 401)
-check('non-POST rejected', (await call(host, '/opencode-go-usage/usage', { method: 'GET' })).status === 405)
-check('malformed body rejected', (await call(host, '/opencode-go-usage/usage', { body: '{oops' })).status === 400)
-check('oversized body rejected', (await call(host, '/opencode-go-usage/usage', { body: JSON.stringify({ pad: 'x'.repeat(70_000) }) })).status === 400)
+check('registers one exact route on the /api channel', host.route?.path === '/api/opencode-go-usage', host.route?.path)
+check('the route takes POST only', Array.isArray(host.route?.methods) && host.route.methods.join(',') === 'POST', JSON.stringify(host.route?.methods))
+check('the route buffers its JSON body', host.route?.requestBody === 'buffered', String(host.route?.requestBody))
+const malformed = await call(host, '/opencode-go-usage/usage', { body: '{oops' })
+check('malformed body rejected', malformed.status === 400 && malformed.json?.error?.code === 'bad-request', String(malformed.status))
 
 // ---- usage -----------------------------------------------------------------
 const usage = await call(host, '/opencode-go-usage/usage')
@@ -164,7 +174,12 @@ check('windows[] variant accepted', (await call(arrayHost, '/opencode-go-usage/u
 
 // ---- endpoints --------------------------------------------------------------
 check('unknown endpoint reported', (await call(host, '/opencode-go-usage/nope')).json?.error?.code === 'unknown-endpoint')
-check('a path outside the channel has no endpoint', (await call(host, '/elsewhere/usage')).json?.error?.code === 'unknown-endpoint')
+const nameless = await host.route.fetch(new Request(`http://127.0.0.1${host.route.path}`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({}),
+}))
+check('a body naming no endpoint is refused', (await nameless.json()).error?.code === 'unknown-endpoint')
 
 // ---- saved keys beat the environment ---------------------------------------
 delete process.env.OPENCODE_GO_API_KEY
@@ -260,8 +275,7 @@ function managerHost({ updateKind = 'git', failWith } = {}) {
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },
     get(name) {
-      if (name === 'webServer') return { protocol: 'http:', port: 0, register(route) { registered.push(route); return () => {} } }
-      if (name === 'connection') return { admit: () => ({}) }
+      if (name === 'connection') return { fetch: { register(route) { registered.push(route); return () => {} } } }
       if (name === 'pluginManager') {
         return {
           async listBundles() { return [{ name: 'dsh-opencode-go-strip', update: updateKind }] },

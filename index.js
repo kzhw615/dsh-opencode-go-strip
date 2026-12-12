@@ -10,12 +10,27 @@
  * dollar amounts nor invents limits.
  */
 
-import { readFile } from 'node:fs/promises'
+import { appendFile, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const API_URL = 'https://opencode.ai/zen/go/v1/usage'
-const CHANNEL = '/opencode-go-usage'
+// TEMPORARY diagnostics for the DSH 0.3.0 report; removed once the cause is known.
+const DEBUG_LOG = join(homedir(), '.dsh', 'opencode-go-usage-debug.log')
+async function debug(...parts) {
+  try {
+    await appendFile(DEBUG_LOG, `${new Date().toISOString()} ${parts.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ')}\n`)
+  } catch {
+    // Diagnostics must never break the feature.
+  }
+}
+/**
+ * The package's browser route: one exact POST route on Connection's shared
+ * `/api` channel. Connection authenticates that channel and admits only the
+ * owner Peer, so the plugin handles no credentials of its own and the browser
+ * never receives the key.
+ */
+const CHANNEL = '/api/opencode-go-usage'
 const UPDATE_INDEX_URL = 'https://raw.githubusercontent.com/kzhw615/dsh-opencode-go-strip/main/plugin-index.json'
 const UPDATE_TTL_MS = 10 * 60_000
 const UPDATE_TIMEOUT_MS = 15_000
@@ -28,7 +43,6 @@ const WINDOW_IDS = ['rolling', 'weekly', 'monthly']
 const SUCCESS_TTL_MS = 60_000
 const FAILURE_TTL_MS = 15_000
 const REQUEST_TIMEOUT_MS = 20_000
-const MAX_BODY_BYTES = 64 * 1024
 
 const WINDOW_ALIASES = new Map([
   ['rolling', 'rolling'], ['rolling5h', 'rolling'], ['5h', 'rolling'], ['5hour', 'rolling'],
@@ -288,6 +302,7 @@ export function apply(ctx) {
   }
 
   async function resolveKey() {
+    await debug('resolveKey', `memory=${memoryKey !== undefined}`)
     if (memoryKey !== undefined) return { key: memoryKey, source: 'memory' }
     const state = await readKeyState()
     const active = state.stored.find((item) => item.id === state.activeId)
@@ -299,6 +314,7 @@ export function apply(ctx) {
 
   async function describeKey() {
     const state = await readKeyState()
+    await debug('describeKey', `stored=${state.stored.length}`, `active=${String(state.activeId)}`, `writable=${state.writable}`, `memory=${memoryKey !== undefined}`)
     const active = state.stored.find((item) => item.id === state.activeId)
     const items = state.stored.map((item) => ({ id: item.id, label: item.label, masked: maskKey(item.key) }))
     if (memoryKey !== undefined) {
@@ -335,11 +351,13 @@ export function apply(ctx) {
     const deadline = deadlineSignal(signal)
     const effective = deadline.signal
     try {
+      await debug('request', `keyLen=${key.length}`, `keyHead=${key.slice(0, 3)}`, `ua=${typeof globalThis.navigator}`)
       const response = await fetch(API_URL, {
         method: 'GET',
         headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
         signal: effective,
       })
+      await debug('response', `status=${response.status}`, `cf-ray=${response.headers.get('cf-ray') ?? '-'}`, `server=${response.headers.get('server') ?? '-'}`)
       if (response.status === 401 || response.status === 403) {
         return fail('unauthorized', 'The OpenCode Go API key was rejected (HTTP 401).')
       }
@@ -347,6 +365,8 @@ export function apply(ctx) {
         return fail('rate-limited', 'OpenCode Go rate-limited this usage query (HTTP 429).')
       }
       if (!response.ok) {
+        const head = await response.text().catch(() => '')
+        await debug('not-ok', `status=${response.status}`, `body=${head.slice(0, 300)}`)
         return fail('http', `OpenCode Go usage request failed with HTTP ${response.status}.`, { status: response.status })
       }
       let body
@@ -600,6 +620,7 @@ export function apply(ctx) {
   }
 
   async function dispatch(endpoint, payload, signal) {
+    await debug('dispatch', endpoint)
     switch (endpoint) {
       case 'usage':
         return loadUsage(false, signal)
@@ -628,54 +649,47 @@ export function apply(ctx) {
   }), 'opencode-go-usage: credential record changes')
 
   /**
-   * One package-private JSON endpoint below the Host's own origin. The route is
-   * mounted on `webServer` and admitted through `connection.admit()`, so only an
-   * authenticated owner Peer (this page) can call it; the browser never receives
-   * the key. `connection.rpc.handle()` would be the natural home for this, but in
-   * this release it resolves `webServer` against the connection service's own
-   * context, which does not inject it, so the call throws.
+   * One package-private JSON endpoint on Connection's shared `/api` channel.
+   * Connection authenticates that channel and admits only the owner Peer (this
+   * page), so the browser never receives the key and no other caller — an agent,
+   * another process, or a remote viewer — can reach the quota route.
    */
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
-    const webServer = webCtx.get('webServer')
-    const connection = webCtx.get('connection')
-    if (webServer === undefined || connection === undefined) {
+  ctx.inject(['connection'], (connCtx) => {
+    const connection = connCtx.get('connection')
+    if (connection === undefined) {
       logger('warn', 'opencode-go-usage: the web transport is unavailable; the quota strip cannot reach this Host.')
       return
     }
 
-    async function respond(req, res) {
-      const admission = connection.admit(req)
-      if (admission.rejection !== undefined) {
-        res.writeHead(admission.rejection)
-        res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-        return
-      }
-      if (req.method !== 'POST') {
-        res.writeHead(405, { allow: 'POST', 'content-type': 'text/plain; charset=utf-8' })
-        res.end('method not allowed')
-        return
-      }
-      let payload
+    /** Answer one already-admitted request whose body names the endpoint. */
+    async function respond(request) {
+      let body
       try {
-        payload = await readJsonBody(req)
+        body = await request.json()
       } catch (error) {
-        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify(fail('bad-request', error instanceof Error ? error.message : String(error))))
-        return
+        return jsonResponse(400, fail('bad-request', error instanceof Error ? error.message : String(error)))
+      }
+      const endpoint = body !== null && typeof body === 'object' ? body.endpoint : undefined
+      if (typeof endpoint !== 'string' || endpoint === '') {
+        return jsonResponse(200, fail('unknown-endpoint', 'The request named no endpoint.'))
       }
       let result
       try {
-        result = await dispatch(endpointOf(req.url), payload, undefined)
+        result = await dispatch(endpoint, body, request.signal)
       } catch (error) {
         result = fail('internal', error instanceof Error ? error.message : String(error))
       }
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(JSON.stringify(result))
+      return jsonResponse(200, result)
     }
 
     try {
-      webCtx.effect(
-        () => webServer.register({ kind: 'prefix', path: CHANNEL, handler: respond }),
+      connCtx.effect(
+        () => connection.fetch.register({
+          path: CHANNEL,
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: respond,
+        }),
         `opencode-go-usage: ${CHANNEL} route`,
       )
     } catch (error) {
@@ -684,24 +698,10 @@ export function apply(ctx) {
   })
 }
 
-/** Endpoint name carried by `req.url` below the channel prefix. */
-function endpointOf(rawUrl) {
-  const path = (rawUrl ?? '').split('?', 1)[0] ?? ''
-  if (!path.startsWith(`${CHANNEL}/`)) return ''
-  return path.slice(CHANNEL.length + 1)
-}
-
-/** Read one small JSON body from a node:http request. */
-async function readJsonBody(req) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error('request body is too large')
-    chunks.push(chunk)
-  }
-  const text = Buffer.concat(chunks).toString('utf8')
-  if (text.trim() === '') return {}
-  const parsed = JSON.parse(text)
-  return parsed !== null && typeof parsed === 'object' ? parsed : {}
+/** One JSON response that no cache may reuse. */
+function jsonResponse(status, value) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
 }
