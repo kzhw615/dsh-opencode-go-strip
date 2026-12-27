@@ -59,15 +59,15 @@
       },
       "versions": [
         {
-          "version": "1.1.4",
-          "publishTimestamp": 1797088281,
+          "version": "1.1.5",
+          "publishTimestamp": 1798338464,
           "source": {
             "type": "git",
             "url": "https://github.com/kzhw615/dsh-opencode-go-strip.git",
-            "commit": "21bf4238d92966f27db087c72171ae134ed530e7"
+            "commit": "8cece05e2f52bf7e7ac86b21444cbc6138247574"
           },
           "engines": {
-            "dsh": "^0.3.0-rc.1"
+            "dsh": "^0.4.0-rc.1"
           }
         }
       ]
