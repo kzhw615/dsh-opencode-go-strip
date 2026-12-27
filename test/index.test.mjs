@@ -5,10 +5,23 @@
  * actually bit us by hand: language ids are lowercase and include English, the
  * pinned commit is a full SHA, and the entry follows the manifest.
  */
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const root = new URL('../', import.meta.url)
+const repoRoot = fileURLToPath(root)
+const hasGit = existsSync(new URL('../.git', import.meta.url))
+/** A shallow clone lacks the pinned commit for reasons unrelated to the index. */
+function cloneIsShallow() {
+  try {
+    return execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: repoRoot, encoding: 'utf8' }).trim() === 'true'
+  } catch {
+    return false
+  }
+}
+const shallow = cloneIsShallow()
 const read = async (path) => JSON.parse(await readFile(new URL(path, root), 'utf8'))
 
 const index = await read('plugin-index.json')
@@ -91,25 +104,29 @@ check('the index lists this package', self !== undefined, manifest.name)
 if (self !== undefined) {
   const newest = (self.versions ?? [])[0]
   check('the listed version matches package.json', newest?.version === manifest.version, `${newest?.version} vs ${manifest.version}`)
-  check('the listed engines match package.json', JSON.stringify(newest?.engines ?? {}) === JSON.stringify(manifest.engines ?? {}))
+  // A released entry describes the commit it pins, so its engines must match
+  // the manifest at that commit. Comparing with the working tree would reject
+  // an unreleased engines bump while the index still names the previous release.
+  if (hasGit && !shallow && newest?.source?.type === 'git') {
+    let pinned
+    try {
+      pinned = JSON.parse(execFileSync('git', ['show', `${newest.source.commit}:package.json`], { cwd: repoRoot, encoding: 'utf8' }))
+    } catch {
+      pinned = undefined
+    }
+    check('the pinned commit carries a readable package.json', pinned !== undefined, newest.source.commit)
+    if (pinned !== undefined) {
+      check('the listed version matches the pinned commit manifest', newest?.version === pinned.version, `${newest?.version} vs ${pinned.version}`)
+      check('the listed engines match the pinned commit manifest', JSON.stringify(newest?.engines ?? {}) === JSON.stringify(pinned.engines ?? {}),
+        `${JSON.stringify(newest?.engines)} vs ${JSON.stringify(pinned.engines)}`)
+    }
+  }
   check('the repository matches package.json', (self.repository?.url ?? '').replace(/\.git$/, '') === manifest.repository.url.replace(/^git\+/, '').replace(/\.git$/, ''))
 }
 
 // A pinned git source must point at a commit this checkout actually contains:
 // regenerating the index before committing the change points it at the wrong code.
-import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-/** A shallow clone lacks the pinned commit for reasons unrelated to the index. */
-function cloneIsShallow() {
-  try {
-    return execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: repoRoot, encoding: 'utf8' }).trim() === 'true'
-  } catch {
-    return false
-  }
-}
-const shallow = cloneIsShallow()
-if (existsSync(new URL('../.git', import.meta.url)) && !shallow) {
+if (hasGit && !shallow) {
   for (const plugin of index.plugins ?? []) {
     for (const version of plugin.versions ?? []) {
       if (version.source?.type !== 'git') continue

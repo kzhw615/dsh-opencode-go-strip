@@ -20,7 +20,7 @@
     "icon.svg"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.4.0-rc.1"
   },
   "scripts": {
     "test": "node test/guards.test.mjs && node test/host.test.mjs && node test/client.test.mjs && node test/index.test.mjs",

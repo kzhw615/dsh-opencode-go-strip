@@ -10,20 +10,11 @@
  * dollar amounts nor invents limits.
  */
 
-import { appendFile, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const API_URL = 'https://opencode.ai/zen/go/v1/usage'
-// TEMPORARY diagnostics for the DSH 0.3.0 report; removed once the cause is known.
-const DEBUG_LOG = join(homedir(), '.dsh', 'opencode-go-usage-debug.log')
-async function debug(...parts) {
-  try {
-    await appendFile(DEBUG_LOG, `${new Date().toISOString()} ${parts.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ')}\n`)
-  } catch {
-    // Diagnostics must never break the feature.
-  }
-}
 /**
  * The package's browser route: one exact POST route on Connection's shared
  * `/api` channel. Connection authenticates that channel and admits only the
@@ -302,7 +293,6 @@ export function apply(ctx) {
   }
 
   async function resolveKey() {
-    await debug('resolveKey', `memory=${memoryKey !== undefined}`)
     if (memoryKey !== undefined) return { key: memoryKey, source: 'memory' }
     const state = await readKeyState()
     const active = state.stored.find((item) => item.id === state.activeId)
@@ -314,7 +304,6 @@ export function apply(ctx) {
 
   async function describeKey() {
     const state = await readKeyState()
-    await debug('describeKey', `stored=${state.stored.length}`, `active=${String(state.activeId)}`, `writable=${state.writable}`, `memory=${memoryKey !== undefined}`)
     const active = state.stored.find((item) => item.id === state.activeId)
     const items = state.stored.map((item) => ({ id: item.id, label: item.label, masked: maskKey(item.key) }))
     if (memoryKey !== undefined) {
@@ -351,13 +340,11 @@ export function apply(ctx) {
     const deadline = deadlineSignal(signal)
     const effective = deadline.signal
     try {
-      await debug('request', `keyLen=${key.length}`, `keyHead=${key.slice(0, 3)}`, `ua=${typeof globalThis.navigator}`)
       const response = await fetch(API_URL, {
         method: 'GET',
         headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
         signal: effective,
       })
-      await debug('response', `status=${response.status}`, `cf-ray=${response.headers.get('cf-ray') ?? '-'}`, `server=${response.headers.get('server') ?? '-'}`)
       if (response.status === 401 || response.status === 403) {
         return fail('unauthorized', 'The OpenCode Go API key was rejected (HTTP 401).')
       }
@@ -365,8 +352,6 @@ export function apply(ctx) {
         return fail('rate-limited', 'OpenCode Go rate-limited this usage query (HTTP 429).')
       }
       if (!response.ok) {
-        const head = await response.text().catch(() => '')
-        await debug('not-ok', `status=${response.status}`, `body=${head.slice(0, 300)}`)
         return fail('http', `OpenCode Go usage request failed with HTTP ${response.status}.`, { status: response.status })
       }
       let body
@@ -620,7 +605,6 @@ export function apply(ctx) {
   }
 
   async function dispatch(endpoint, payload, signal) {
-    await debug('dispatch', endpoint)
     switch (endpoint) {
       case 'usage':
         return loadUsage(false, signal)

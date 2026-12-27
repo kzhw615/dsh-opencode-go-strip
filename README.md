@@ -24,10 +24,10 @@ The three windows come from the OpenCode Go plan: rolling 5-hour, weekly, monthl
 
 - DeepSeek Harness with the Web UI (Desktop app or `dsh web`).
 - An OpenCode Go (or Go Plus) subscription.
-- Tested against DSH `0.2.2-rc.2`. The plugin only uses documented extension points
-  (`conversation.composer.dock`, `webServer.register`, `connection.admit`,
-  `credentials`), but DSH moves fast — an incompatibility shows up as the strip
-  failing to appear, not as a crash.
+- Targets DSH `0.4.0-rc.1`. The plugin only uses documented extension points
+  (`conversation.composer.dock`, `connection.fetch.register` on the shared `/api`
+  channel, `credentials`), but DSH moves fast — an incompatibility shows up as the
+  strip failing to appear, not as a crash.
 
 ## Install
 
@@ -55,8 +55,8 @@ Every route ends the same way: the bundle enables itself and the strip appears t
 next time a session is open. To pick up later commits, remove the bundle and add it
 again; an unchanged address is reported as already installed.
 
-`package.json` declares `engines.dsh: ">=0.2.2-rc.2"`, so an older Harness refuses
-the install instead of accepting a bundle whose slot never registers.
+`package.json` declares `engines.dsh: "^0.4.0-rc.1"`, so a Harness outside that
+range refuses the bundle instead of accepting a version whose APIs it does not support.
 
 ## Updates
 
@@ -162,10 +162,10 @@ exists. `test/host.test.mjs` drives the real HTTP handler with a stubbed `fetch`
 
 ## Notes for maintainers
 
-- The plugin mounts its own admitted HTTP route (`/opencode-go-usage`) instead of
-  `connection.rpc.handle()`. In DSH `0.2.2-rc.2` that helper resolves `webServer`
-  against the connection service's own context, which does not inject it, so the call
-  throws `cannot get property "webServer" without inject` for any outside plugin.
+- The plugin mounts an exact POST route on Connection's shared `/api` channel through
+  `connection.fetch.register` (`/api/opencode-go-usage`). Connection authenticates the
+  channel and admits only its owner Peer, so the plugin handles no credentials itself.
+  The earlier `webServer.register` + `connection.admit` prefix route was removed.
 - Styling uses the host's theme and type tokens only (`--dsw-alias-*`, `--dsw-font-*`,
   `--dsw-radius-*`), with fallbacks, so a renamed token degrades appearance but never
   breaks rendering.
@@ -210,8 +210,8 @@ https://github.com/kzhw615/dsh-opencode-go-strip
 四条路殊途同归：bundle 会自动启用，打开会话就能看到细条。想更新到新提交，移除后重新添
 加即可（地址没变时会被判定为「已安装」）。
 
-`package.json` 声明了 `engines.dsh: ">=0.2.2-rc.2"`，更老的 DSH 会直接拒绝安装，而不是
-装上去却看不到细条。
+`package.json` 声明了 `engines.dsh: "^0.4.0-rc.1"`，范围之外的 DSH 会直接拒绝这个
+bundle，而不是加载它不支持的 API。
 
 ### 配置 Key
 

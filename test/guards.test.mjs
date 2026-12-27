@@ -78,6 +78,23 @@ check('labels stay dimmer than values', /\.ocg-pop-label \{[^}]*label-tertiary/.
 
 // --------------------------------------------------------------- behaviour
 check('the key is never returned to the page', !/value\.key\b/.test(client) && host.includes('maskKey'))
+// The temporary 0.3.0 diagnostics wrote the key's length, its first three
+// characters, and non-2xx response bodies to ~/.dsh/opencode-go-usage-debug.log.
+// No debug sink or key-derived fragment may come back.
+const debugLeaks = [
+  ['debug log path', /opencode-go-usage-debug\.log/],
+  ['debug log constant', /\bDEBUG_LOG\b/],
+  ['debug helper', /\bdebug\s*\(/],
+  ['key length diagnostic', /\bkeyLen\b/],
+  ['key prefix diagnostic', /\bkeyHead\b/],
+  ['appended log file', /\bappendFile\b/],
+  ['response body diagnostic', /\bresponse\.text\(\)/],
+]
+for (const [file, source] of [['index.js', host], ['client.js', client]]) {
+  for (const [what, pattern] of debugLeaks) {
+    check(`${file} has no ${what}`, !pattern.test(source))
+  }
+}
 // Quoted literals only, so the doc comment above the constant does not count.
 // Two endpoints are declared: the usage API, and this plugin's own release index.
 const endpoints = [...new Set(host.match(/'https?:\/\/[^']+'/g) ?? [])]

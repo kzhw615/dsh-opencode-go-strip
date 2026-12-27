@@ -30,6 +30,7 @@ const usageBody = {
 
 let fetchCalls = 0
 let fetchMode = 'ok'
+let failedResponse
 const releaseIndex = {
   format: 1,
   title: 'Releases',
@@ -52,6 +53,10 @@ const fakeFetch = async (url) => {
   if (fetchMode === 'unauthorized') return new Response('{}', { status: 401 })
   if (fetchMode === 'not-json') return new Response('<html>nope</html>', { status: 200 })
   if (fetchMode === 'garbage') return new Response(JSON.stringify({ hello: 'world' }), { status: 200 })
+  if (fetchMode === 'server-error') {
+    failedResponse = new Response('upstream failure details', { status: 500 })
+    return failedResponse
+  }
   return new Response(JSON.stringify(usageBody), { status: 200 })
 }
 
@@ -162,6 +167,10 @@ fetchMode = 'garbage'
 check('unknown payload reported', (await call(host, '/opencode-go-usage/refresh')).json?.error?.code === 'unexpected-payload')
 fetchMode = 'not-json'
 check('non-JSON body reported as payload problem', (await call(host, '/opencode-go-usage/refresh')).json?.error?.code === 'unexpected-payload')
+fetchMode = 'server-error'
+const serverError = (await call(host, '/opencode-go-usage/refresh')).json
+check('other non-2xx statuses map to http', serverError?.error?.code === 'http' && serverError?.error?.details?.status === 500, JSON.stringify(serverError))
+check('a failed response body is not read', failedResponse?.bodyUsed === false, String(failedResponse?.bodyUsed))
 fetchMode = 'ok'
 
 // ---- windows[] variant ------------------------------------------------------
