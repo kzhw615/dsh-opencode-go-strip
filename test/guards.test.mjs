@@ -11,6 +11,7 @@ import { readFile } from 'node:fs/promises'
 const root = new URL('../', import.meta.url)
 const client = await readFile(new URL('client.js', root), 'utf8')
 const host = await readFile(new URL('index.js', root), 'utf8')
+const readme = await readFile(new URL('README.md', root), 'utf8')
 const css = client.slice(client.indexOf('const CSS = `'), client.indexOf('\n`\n', client.indexOf('const CSS = `')))
 
 const failures = []
@@ -113,6 +114,23 @@ check('a session-only key survives a missing store', client.includes('forceMemor
 check('several keys live in one grant record', host.includes("kind: 'grant'") && host.includes('KEYS_RECORD'))
 check('the previous single-key record is still read', host.includes('LEGACY_KEY_RECORD'))
 check('switching keys invalidates the cache', host.includes('async function selectKey') && /async function selectKey[\s\S]{0,400}resetCache\(\)/.test(host))
+check('Host usage success cache is five minutes', /const SUCCESS_TTL_MS = 300_000\b/.test(host))
+check('Host failure cache stays 15 seconds', /const FAILURE_TTL_MS = 15_000\b/.test(host))
+check('Host update cache stays ten minutes', /const UPDATE_TTL_MS = 10 \* 60_000\b/.test(host))
+check('page usage poll stays once a minute', client.includes('const POLL_MS = 60_000'))
+check('page update poll stays ten minutes', client.includes('const UPDATE_POLL_MS = 10 * 60_000'))
+check('resetCache retires in-flight requests by generation',
+  /cache\.generation \+= 1/.test(host) && /generation === cache\.generation/.test(host))
+check('a synchronously reset request never claims the new inflight slot',
+  /if \(generation === cache\.generation\) cache\.inflight = pending/.test(host)
+  && /if \(cache\.inflight === pending\) cache\.inflight = undefined/.test(host))
+check('README documents the 5-minute Host cache and one-minute poll',
+  /cached on the Host for 5 minutes/.test(readme)
+  && /polls about once a minute while the page is visible/.test(readme)
+  && /5–6 minutes/.test(readme)
+  && /缓存 5 分钟/.test(readme)
+  && /更改、保存、切换或清除 Key 都会立即让 Host 缓存失效/.test(readme)
+  && !/cached for 60 s/.test(readme))
 check('the active key is cleared from the footer', client.includes("callHost('clearKey', keyInfo?.activeId"))
 check('every listed key has a remove control', client.includes("className: 'ocg-menu-del'") && client.includes('async (id) =>'))
 check('removal is a two-step action', client.includes('if (deletingId !== id)'))

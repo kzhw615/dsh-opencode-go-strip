@@ -31,7 +31,7 @@ const SESSION_ID = 'session'
 const LEGACY_ITEM_ID = 'saved'
 const ENV_NAMES = ['OPENCODE_GO_API_KEY', 'OPENCODE_ZEN_GO_API_KEY', 'OPENCODE_API_KEY']
 const WINDOW_IDS = ['rolling', 'weekly', 'monthly']
-const SUCCESS_TTL_MS = 60_000
+const SUCCESS_TTL_MS = 300_000
 const FAILURE_TTL_MS = 15_000
 const REQUEST_TIMEOUT_MS = 20_000
 
@@ -148,7 +148,7 @@ function deadlineSignal(signal) {
 }
 
 export function apply(ctx) {
-  const cache = { at: 0, result: undefined, inflight: undefined }
+  const cache = { at: 0, result: undefined, inflight: undefined, generation: 0 }
   /** A key this session only: never written to the credential store. */
   let memoryKey
 
@@ -170,8 +170,12 @@ export function apply(ctx) {
   }
 
   function resetCache() {
+    // Bump the generation first: a request already in flight belongs to the old
+    // key, so it must not write its result back or touch a newer inflight slot.
+    cache.generation += 1
     cache.result = undefined
     cache.at = 0
+    cache.inflight = undefined
   }
 
   /** The environment variable that currently supplies a key, if any. */
@@ -503,6 +507,7 @@ export function apply(ctx) {
       if (now - cache.at < ttl) return cache.result
     }
     if (cache.inflight !== undefined) return cache.inflight
+    const generation = cache.generation
     const pending = (async () => {
       const resolved = await resolveKey()
       if (resolved === undefined) {
@@ -512,18 +517,23 @@ export function apply(ctx) {
       if (result.ok === true) result.value.keySource = resolved.source
       return result
     })()
-    cache.inflight = pending
+    // resolveKey() may have triggered a synchronous reset (for example a
+    // credential-store event); a pending from a retired generation must not
+    // occupy the new generation's inflight slot.
+    if (generation === cache.generation) cache.inflight = pending
     try {
       const result = await pending
       // A caller that went away says nothing about the key or the service, so it
-      // must not poison the next reader for the failure TTL.
-      if (result.ok === true || result.error.code !== 'cancelled') {
+      // must not poison the next reader for the failure TTL. A reset likewise
+      // retires this request: its answer may still return to its caller, but it
+      // must not overwrite state that a newer key or request now owns.
+      if (generation === cache.generation && (result.ok === true || result.error.code !== 'cancelled')) {
         cache.result = result
         cache.at = Date.now()
       }
       return result
     } finally {
-      cache.inflight = undefined
+      if (cache.inflight === pending) cache.inflight = undefined
     }
   }
 

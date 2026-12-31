@@ -80,6 +80,7 @@ const savedItems = (store) => store.records.get(KEYS)?.payload?.items ?? []
 
 function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
   const registered = []
+  const listeners = new Map()
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },
     get(name) {
@@ -91,7 +92,10 @@ function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
       if (name === 'credentials') return credentials
       return undefined
     },
-    on() { return () => {} },
+    on(event, listener) {
+      listeners.set(event, listener)
+      return () => { if (listeners.get(event) === listener) listeners.delete(event) }
+    },
     effect(callback) { const dispose = callback(); return () => { if (typeof dispose === 'function') dispose() } },
     inject(services, callback) {
       for (const service of services) if (ctx.get(service) === undefined) return
@@ -100,7 +104,10 @@ function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
   }
   globalThis.fetch = fetchImpl
   apply(ctx)
-  return { route: registered[0] }
+  return {
+    route: registered[0],
+    emit(event, ...args) { listeners.get(event)?.(...args) },
+  }
 }
 
 /** Drive the registered exact route the way Connection's shared handler does. */
@@ -346,6 +353,394 @@ check('...and saving to the store fails cleanly',
   (await call(bare, '/opencode-go-usage/setKey', { body: JSON.stringify({ key: SECRET }) })).json?.error?.code === 'no-credential-store')
 
 await rm(home, { recursive: true, force: true })
+
+// ---- cache lifetime, concurrency and reset generations (fake clock) ---------
+// Everything below runs on a virtual clock; fetch is still stubbed, so no
+// network or real credential is involved.
+process.env.OPENCODE_GO_API_KEY = SECRET
+const realDateNow = Date.now
+let virtualNow = 1_000_000
+Date.now = () => virtualNow
+const flush = () => new Promise((resolve) => setImmediate(resolve))
+const rollingResponse = (percent, status = 200) => new Response(JSON.stringify({
+  usage: {
+    rolling: { status: 'ok', percent, resetsAt: null },
+    weekly: { status: 'ok', percent: 1, resetsAt: null },
+    monthly: { status: 'ok', percent: 2, resetsAt: null },
+  },
+  plan: 'go',
+}), { status })
+const keyOf = (init) => String(init?.headers?.authorization ?? '').replace(/^Bearer\s+/i, '')
+const ALPHA = 'offline-test-key-alpha-0001'
+const BETA = 'offline-test-key-beta-0002'
+const selectSessionKey = (target, key) => call(target, '/opencode-go-usage/setKey', {
+  body: JSON.stringify({ key, persist: false }),
+})
+
+// Success TTL is five minutes; failures keep their own 15 s TTL.
+let ttlFetches = 0
+const ttlHost = makeHost({
+  fetchImpl: async () => {
+    ttlFetches += 1
+    return new Response(JSON.stringify(usageBody), { status: 200 })
+  },
+})
+const ttlCall = async (time, endpoint = 'usage') => {
+  virtualNow = time
+  return call(ttlHost, `/opencode-go-usage/${endpoint}`)
+}
+const TTL_START = 1_000_000
+const ttlFirst = await ttlCall(TTL_START)
+check('success populates the cache with one request', ttlFirst.json?.ok === true && ttlFetches === 1, `${ttlFetches}`)
+const ttlHit = await ttlCall(TTL_START + 299_999)
+check('a success is served from cache just under five minutes', ttlHit.json?.ok === true
+  && ttlHit.json?.value?.windows?.[0]?.percent === 11.4 && ttlFetches === 1, `${ttlFetches}`)
+const ttlExpired = await ttlCall(TTL_START + 300_000)
+check('the success cache expires at five minutes', ttlExpired.json?.ok === true && ttlFetches === 2, `${ttlFetches}`)
+const ttlRefresh = await ttlCall(TTL_START + 310_000, 'refresh')
+check('refresh bypasses a still-valid success cache', ttlRefresh.json?.ok === true && ttlFetches === 3, `${ttlFetches}`)
+const ttlAfterRefreshHit = await ttlCall(TTL_START + 310_000 + 299_999)
+check('refresh restarts the five-minute window', ttlAfterRefreshHit.json?.ok === true && ttlFetches === 3, `${ttlFetches}`)
+const ttlAfterRefreshExpired = await ttlCall(TTL_START + 310_000 + 300_000)
+check('the cache expires five minutes after the refresh', ttlAfterRefreshExpired.json?.ok === true && ttlFetches === 4, `${ttlFetches}`)
+
+let failureFetches = 0
+let failMode = true
+const failureHost = makeHost({
+  fetchImpl: async () => {
+    failureFetches += 1
+    if (failMode) return new Response('{}', { status: 500 })
+    return new Response(JSON.stringify(usageBody), { status: 200 })
+  },
+})
+const failureCall = async (time) => {
+  virtualNow = time
+  return call(failureHost, '/opencode-go-usage/usage')
+}
+const FAIL_START = 2_000_000
+const failFirst = await failureCall(FAIL_START)
+check('a failed query is cached as a failure', failFirst.json?.ok === false
+  && failFirst.json?.error?.code === 'http' && failureFetches === 1, `${failureFetches}`)
+const failCached = await failureCall(FAIL_START + 14_999)
+check('a failure is reused within its 15 s TTL', failCached.json?.error?.code === 'http' && failureFetches === 1, `${failureFetches}`)
+const failExpired = await failureCall(FAIL_START + 15_000)
+check('the failure cache expires at 15 s', failExpired.json?.error?.code === 'http' && failureFetches === 2, `${failureFetches}`)
+failMode = false
+const failRecovered = await failureCall(FAIL_START + 30_000)
+check('a later poll recovers after the failure TTL', failRecovered.json?.ok === true && failureFetches === 3, `${failureFetches}`)
+
+// Concurrent readers share one upstream request, including a joining refresh.
+let mergeFetches = 0
+let releaseMerge
+const mergeGate = new Promise((resolve) => { releaseMerge = resolve })
+const mergeHost = makeHost({
+  fetchImpl: async () => {
+    mergeFetches += 1
+    await mergeGate
+    return new Response(JSON.stringify(usageBody), { status: 200 })
+  },
+})
+const MERGE_START = 3_000_000
+virtualNow = MERGE_START
+const mergeFirst = call(mergeHost, '/opencode-go-usage/usage')
+await flush()
+const mergeSecond = call(mergeHost, '/opencode-go-usage/usage')
+const mergeRefresh = call(mergeHost, '/opencode-go-usage/refresh')
+await flush()
+check('concurrent usage calls merge into one upstream request', mergeFetches === 1, `${mergeFetches}`)
+releaseMerge()
+const [mergeA, mergeB, mergeC] = await Promise.all([mergeFirst, mergeSecond, mergeRefresh])
+check('all merged callers receive the single answer', mergeA.json?.ok === true && mergeB.json?.ok === true && mergeC.json?.ok === true)
+check('the merged answer is the same for every caller',
+  mergeA.json?.value?.windows?.[0]?.percent === 11.4
+  && mergeB.json?.value?.windows?.[0]?.percent === 11.4
+  && mergeC.json?.value?.windows?.[0]?.percent === 11.4)
+const mergeCached = await call(mergeHost, '/opencode-go-usage/usage')
+check('the merged answer is cached once resolved', mergeCached.json?.ok === true && mergeFetches === 1, `${mergeFetches}`)
+
+// Resetting during an in-flight request retires it: the new key starts its own
+// request and the old request must not clear or overwrite newer state.
+virtualNow = 4_000_000
+const pendingA = new Map()
+const fetchesA = []
+const resetHostA = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    fetchesA.push(key)
+    return new Promise((resolve) => pendingA.set(key, resolve))
+  },
+})
+await selectSessionKey(resetHostA, ALPHA)
+const RESET_A = 4_000_000
+virtualNow = RESET_A
+const staleA = call(resetHostA, '/opencode-go-usage/usage')
+await flush()
+check('the old-key request reaches upstream', fetchesA.length === 1 && fetchesA[0] === ALPHA, `${fetchesA.length}`)
+await selectSessionKey(resetHostA, BETA)
+const freshA = call(resetHostA, '/opencode-go-usage/usage')
+await flush()
+check('a reset starts a fresh upstream request for the new key',
+  fetchesA.length === 2 && fetchesA[1] === BETA, `${fetchesA.length}`)
+const joinedA = call(resetHostA, '/opencode-go-usage/usage')
+await flush()
+check('a caller during the new request joins it instead of refetching', fetchesA.length === 2, `${fetchesA.length}`)
+pendingA.get(ALPHA)(rollingResponse(11))
+const staleAResult = await staleA
+check('the retired request still answers its own caller',
+  staleAResult.json?.ok === true && staleAResult.json?.value?.windows?.[0]?.percent === 11)
+check('the retired request does not disturb the new in-flight slot', fetchesA.length === 2, `${fetchesA.length}`)
+if (pendingA.has(BETA)) pendingA.get(BETA)(rollingResponse(22))
+const [freshAResult, joinedAResult] = await Promise.all([freshA, joinedA])
+check('the new-key request resolves with the new key answer',
+  freshAResult.json?.ok === true && freshAResult.json?.value?.windows?.[0]?.percent === 22)
+check('the joined caller receives the new-key answer, not the retired one',
+  joinedAResult.json?.value?.windows?.[0]?.percent === 22)
+const cachedA = await call(resetHostA, '/opencode-go-usage/usage')
+check('only the new-key answer is cached after the reset',
+  cachedA.json?.value?.windows?.[0]?.percent === 22 && fetchesA.length === 2, `${fetchesA.length}`)
+
+// Reset while the old request is in flight, and it finishes before any new
+// request starts: the next reader must start fresh for the new key.
+virtualNow = 5_000_000
+const pendingB = new Map()
+const fetchesB = []
+const resetHostB = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    fetchesB.push(key)
+    return new Promise((resolve) => pendingB.set(key, resolve))
+  },
+})
+await selectSessionKey(resetHostB, ALPHA)
+const RESET_B = 5_000_000
+virtualNow = RESET_B
+const staleB = call(resetHostB, '/opencode-go-usage/usage')
+await flush()
+await selectSessionKey(resetHostB, BETA)
+pendingB.get(ALPHA)(rollingResponse(11))
+const staleBResult = await staleB
+check('the retired request still answers its caller before the reset settles',
+  staleBResult.json?.value?.windows?.[0]?.percent === 11)
+const afterResetB = call(resetHostB, '/opencode-go-usage/usage')
+await flush()
+check('a late old-key result is not written back to the cache',
+  fetchesB.length === 2 && fetchesB[1] === BETA, `${fetchesB.length}`)
+check('the post-reset caller does not join the retired in-flight request', pendingB.has(BETA))
+if (pendingB.has(BETA)) pendingB.get(BETA)(rollingResponse(22))
+const afterResetBResult = await afterResetB
+check('the post-reset request resolves with the new-key answer',
+  afterResetBResult.json?.value?.windows?.[0]?.percent === 22 && fetchesB.length === 2, `${fetchesB.length}`)
+
+// The new-key request finishes first, then the old one returns a success: the
+// late answer must not overwrite the cache the new key now owns.
+virtualNow = 6_000_000
+let pendingC
+const fetchesC = []
+const resetHostC = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    fetchesC.push(key)
+    if (key === ALPHA) return new Promise((resolve) => { pendingC = resolve })
+    return rollingResponse(22)
+  },
+})
+await selectSessionKey(resetHostC, ALPHA)
+virtualNow = 6_000_000
+const staleC = call(resetHostC, '/opencode-go-usage/usage')
+await flush()
+check('a request for the old key is pending before the reset', fetchesC.length === 1 && typeof pendingC === 'function')
+await selectSessionKey(resetHostC, BETA)
+const freshCPromise = call(resetHostC, '/opencode-go-usage/usage')
+await flush()
+check('the new-key request starts while the old one is still pending', fetchesC.length === 2, `${fetchesC.length}`)
+pendingC(rollingResponse(11))
+const [freshCResult, staleCResult] = await Promise.all([freshCPromise, staleC])
+check('the new-key request completes with the new-key answer first',
+  freshCResult.json?.value?.windows?.[0]?.percent === 22, JSON.stringify(freshCResult.json?.value?.windows?.[0] ?? null))
+check('the old caller still gets its own late answer', staleCResult.json?.value?.windows?.[0]?.percent === 11)
+const cachedC = await call(resetHostC, '/opencode-go-usage/usage')
+check('a late old-key success cannot overwrite the new-key cache',
+  cachedC.json?.value?.windows?.[0]?.percent === 22 && fetchesC.length === 2, `${fetchesC.length}`)
+
+// Same ordering, but the late old-key answer is a failure: it must not poison
+// the cache nor replace the new key's fresh success with a 15 s failure.
+virtualNow = 7_000_000
+let pendingD
+const fetchesD = []
+const resetHostD = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    fetchesD.push(key)
+    if (key === ALPHA) return new Promise((resolve) => { pendingD = () => resolve(new Response('{}', { status: 500 })) })
+    return rollingResponse(22)
+  },
+})
+await selectSessionKey(resetHostD, ALPHA)
+virtualNow = 7_000_000
+const staleD = call(resetHostD, '/opencode-go-usage/usage')
+await flush()
+await selectSessionKey(resetHostD, BETA)
+const freshDPromise = call(resetHostD, '/opencode-go-usage/usage')
+await flush()
+check('the new-key request starts before the old failure resolves', fetchesD.length === 2, `${fetchesD.length}`)
+pendingD()
+const [freshDResult, staleDResult] = await Promise.all([freshDPromise, staleD])
+check('the new-key request succeeds while the old one failed',
+  freshDResult.json?.ok === true, JSON.stringify(freshDResult.json?.error ?? freshDResult.json?.ok))
+check('the old caller sees its own late failure', staleDResult.json?.error?.code === 'http')
+const cachedD = await call(resetHostD, '/opencode-go-usage/usage')
+check('a late old-key failure cannot poison the new-key cache',
+  cachedD.json?.ok === true && cachedD.json?.value?.windows?.[0]?.percent === 22 && fetchesD.length === 2, `${fetchesD.length}`)
+
+// A reset fired synchronously while resolveKey() is running (here: a
+// credential-store event inside describeRecord) must not let the retired
+// pending claim the new generation's inflight slot.
+virtualNow = 8_000_000
+let syncHost
+let syncResetFired = false
+const syncStore = {
+  async describeRecord() {
+    if (!syncResetFired) {
+      syncResetFired = true
+      syncHost.emit('credentials/record-updated', KEYS)
+    }
+    return { configured: false, writable: true }
+  },
+  async readRecord() { return undefined },
+}
+const syncFetches = []
+const syncPending = []
+let syncFirstResolved = false
+syncHost = makeHost({
+  credentials: syncStore,
+  fetchImpl: async (_url, init) => {
+    const position = syncFetches.length
+    syncFetches.push(keyOf(init))
+    if (position === 0) {
+      return new Promise((resolve) => {
+        syncPending[0] = (response) => {
+          syncFirstResolved = true
+          resolve(response)
+        }
+      })
+    }
+    if (!syncFirstResolved) return new Promise((resolve) => { syncPending[1] = resolve })
+    return rollingResponse(22)
+  },
+})
+const SYNC_RESET = 8_000_000
+virtualNow = SYNC_RESET
+const syncOld = call(syncHost, '/opencode-go-usage/usage')
+await flush()
+check('key-resolution sync reset reaches the upstream request',
+  syncFetches.length === 1 && typeof syncPending[0] === 'function', `${syncFetches.length}`)
+const syncFresh = call(syncHost, '/opencode-go-usage/usage')
+await flush()
+check('a pending retired during key resolution does not occupy the new inflight slot',
+  syncFetches.length === 2 && typeof syncPending[1] === 'function', `${syncFetches.length}`)
+const syncJoined = call(syncHost, '/opencode-go-usage/usage')
+await flush()
+check('the post-reset request still merges its own concurrent caller', syncFetches.length === 2, `${syncFetches.length}`)
+syncPending[0](rollingResponse(11))
+const syncOldResult = await syncOld
+check('the synchronously retired request still answers its own caller',
+  syncOldResult.json?.ok === true && syncOldResult.json?.value?.windows?.[0]?.percent === 11)
+check('the synchronously retired request does not clear the new inflight slot', syncFetches.length === 2, `${syncFetches.length}`)
+if (typeof syncPending[1] === 'function') syncPending[1](rollingResponse(22))
+const [syncFreshResult, syncJoinedResult] = await Promise.all([syncFresh, syncJoined])
+check('the post-reset request resolves with the new answer',
+  syncFreshResult.json?.ok === true && syncFreshResult.json?.value?.windows?.[0]?.percent === 22,
+  JSON.stringify(syncFreshResult.json?.value?.windows?.[0] ?? syncFreshResult.json?.error ?? null))
+check('the caller merged with the post-reset request gets the new answer',
+  syncJoinedResult.json?.value?.windows?.[0]?.percent === 22)
+const syncFetchesBeforeCached = syncFetches.length
+const syncCached = await call(syncHost, '/opencode-go-usage/usage')
+check('the synchronously retired answer is not cached',
+  syncCached.json?.value?.windows?.[0]?.percent === 22 && syncFetches.length === syncFetchesBeforeCached,
+  `${syncFetchesBeforeCached} -> ${syncFetches.length}`)
+
+// A reset while a manual refresh is in flight retires that refresh too: the
+// new usage request starts for the new key and the late refresh cannot
+// overwrite the new cache.
+virtualNow = 9_000_000
+let pendingRefresh
+const refreshFetches = []
+const refreshResetHost = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    refreshFetches.push(key)
+    if (key === ALPHA) return new Promise((resolve) => { pendingRefresh = resolve })
+    return rollingResponse(22)
+  },
+})
+await selectSessionKey(refreshResetHost, ALPHA)
+virtualNow = 9_000_000
+const staleRefresh = call(refreshResetHost, '/opencode-go-usage/refresh')
+await flush()
+check('the old-key refresh reaches upstream',
+  refreshFetches.length === 1 && refreshFetches[0] === ALPHA && typeof pendingRefresh === 'function', `${refreshFetches.length}`)
+await selectSessionKey(refreshResetHost, BETA)
+const freshAfterRefreshReset = call(refreshResetHost, '/opencode-go-usage/usage')
+await flush()
+check('a reset during an in-flight refresh starts a fresh request for the new key',
+  refreshFetches.length === 2 && refreshFetches[1] === BETA, `${refreshFetches.length}`)
+if (typeof pendingRefresh === 'function') pendingRefresh(rollingResponse(11))
+const [staleRefreshResult, freshAfterRefreshResetResult] = await Promise.all([staleRefresh, freshAfterRefreshReset])
+check('the retired refresh still answers its own caller',
+  staleRefreshResult.json?.ok === true && staleRefreshResult.json?.value?.windows?.[0]?.percent === 11)
+check('the request started after resetting an in-flight refresh gets the new answer',
+  freshAfterRefreshResetResult.json?.ok === true && freshAfterRefreshResetResult.json?.value?.windows?.[0]?.percent === 22)
+const cachedAfterRefreshReset = await call(refreshResetHost, '/opencode-go-usage/usage')
+check('a late refresh answer cannot overwrite the post-reset cache',
+  cachedAfterRefreshReset.json?.value?.windows?.[0]?.percent === 22 && refreshFetches.length === 2, `${refreshFetches.length}`)
+
+// Consecutive resets retire every older in-flight request: the middle and
+// first requests resolve later but only the newest key's result is cached.
+virtualNow = 10_000_000
+const GAMMA = 'offline-test-key-gamma-0003'
+const chainPending = new Map()
+const chainFetches = []
+const chainHost = makeHost({
+  fetchImpl: async (_url, init) => {
+    const key = keyOf(init)
+    chainFetches.push(key)
+    if (key === ALPHA || key === BETA) return new Promise((resolve) => chainPending.set(key, resolve))
+    return rollingResponse(33)
+  },
+})
+await selectSessionKey(chainHost, ALPHA)
+const CHAIN_START = 10_000_000
+virtualNow = CHAIN_START
+const chainOldA = call(chainHost, '/opencode-go-usage/usage')
+await flush()
+check('the first key request reaches upstream',
+  chainFetches.length === 1 && chainFetches[0] === ALPHA && chainPending.has(ALPHA), `${chainFetches.length}`)
+await selectSessionKey(chainHost, BETA)
+const chainOldB = call(chainHost, '/opencode-go-usage/usage')
+await flush()
+check('the second key starts a fresh request after the first reset',
+  chainFetches.length === 2 && chainFetches[1] === BETA && chainPending.has(BETA), `${chainFetches.length}`)
+await selectSessionKey(chainHost, GAMMA)
+const chainNew = call(chainHost, '/opencode-go-usage/usage')
+await flush()
+check('a second reset starts a fresh request for the newest key',
+  chainFetches.length === 3 && chainFetches[2] === GAMMA, `${chainFetches.length}`)
+if (chainPending.has(BETA)) chainPending.get(BETA)(rollingResponse(22))
+if (chainPending.has(ALPHA)) chainPending.get(ALPHA)(rollingResponse(11))
+const [chainNewResult, chainBResult, chainAResult] = await Promise.all([chainNew, chainOldB, chainOldA])
+check('the newest key request resolves with its own answer',
+  chainNewResult.json?.ok === true && chainNewResult.json?.value?.windows?.[0]?.percent === 33,
+  JSON.stringify(chainNewResult.json?.value?.windows?.[0] ?? chainNewResult.json?.error ?? null))
+check('the middle retired request still answers its own caller',
+  chainBResult.json?.ok === true && chainBResult.json?.value?.windows?.[0]?.percent === 22)
+check('the first retired request still answers its own caller',
+  chainAResult.json?.ok === true && chainAResult.json?.value?.windows?.[0]?.percent === 11)
+const chainCached = await call(chainHost, '/opencode-go-usage/usage')
+check('only the newest key result is cached after consecutive resets',
+  chainCached.json?.value?.windows?.[0]?.percent === 33 && chainFetches.length === 3, `${chainFetches.length}`)
+
+delete process.env.OPENCODE_GO_API_KEY
+Date.now = realDateNow
 
 if (failures.length > 0) {
   console.error(`${failures.length} host check(s) failed:`)

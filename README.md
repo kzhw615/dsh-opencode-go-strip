@@ -139,10 +139,14 @@ opens the input form directly.
 
 The endpoint returns **percentages only** (`percent`, `status`, `resetsAt` per window),
 so no dollar amounts or per-model balances are derived, and several keys are not
-summed. Successful responses are cached for 60 s and failures for 15 s; the strip polls
-about once a minute while the page is visible, and **Refresh** is not throttled. A failed
-refresh keeps the last good numbers on screen with a *last refresh failed* note, and a
-window the endpoint does not report shows *Not reported* instead of disappearing.
+summed. Successful responses are cached on the Host for 5 minutes and failures for
+15 s; the strip still polls about once a minute while the page is visible, so the
+displayed numbers can trail the service by up to roughly 5–6 minutes (the 5-minute
+cache plus the next one-minute poll). **Refresh** bypasses the cache immediately and is
+not throttled; changing, saving, switching, or clearing a key invalidates the Host cache
+immediately. A failed refresh keeps the last good numbers on screen with a *last
+refresh failed* note, and a window the endpoint does not report shows *Not reported*
+instead of disappearing.
 
 ## Development
 
@@ -264,6 +268,14 @@ Key 只留在 Host 侧，浏览器只拿到掩码；只会发往 `https://openco
 保存时写入 DSH 凭证库（`~/.dsh/.credentials.yaml`，权限 600，**明文 YAML**，与你其他
 provider key 同一个文件）。插件不写日志、不注册 agent 工具、不写会话事件，Key 不会进入
 对话记录或模型请求。
+
+### 数据与刷新
+
+接口只返回百分比，不推算金额，也不把多个 Key 相加。Host 侧成功结果缓存 5 分钟、失败
+缓存 15 秒；页面可见时仍约每分钟轮询一次，因此显示的数字最多可能比服务端滞后约
+5–6 分钟（5 分钟缓存 + 下一次 1 分钟轮询）。**刷新** 会立即绕过缓存且不节流；
+更改、保存、切换或清除 Key 都会立即让 Host 缓存失效。刷新失败时保留上一次成功的数字并显示「上次刷新失败」，
+接口未返回的窗口显示「未返回数据」而不是消失。
 
 ### 限制
 
