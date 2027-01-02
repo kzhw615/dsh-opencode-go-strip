@@ -78,7 +78,7 @@ function makeStore() {
 }
 const savedItems = (store) => store.records.get(KEYS)?.payload?.items ?? []
 
-function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
+function makeHost({ credentials, fetchImpl = fakeFetch, manager } = {}) {
   const registered = []
   const listeners = new Map()
   const ctx = {
@@ -90,6 +90,7 @@ function makeHost({ credentials, fetchImpl = fakeFetch } = {}) {
         return { fetch: { register(route) { registered.push(route); return () => {} } } }
       }
       if (name === 'credentials') return credentials
+      if (name === 'pluginManager') return manager
       return undefined
     },
     on(event, listener) {
@@ -738,6 +739,99 @@ check('the first retired request still answers its own caller',
 const chainCached = await call(chainHost, '/opencode-go-usage/usage')
 check('only the newest key result is cached after consecutive resets',
   chainCached.json?.value?.windows?.[0]?.percent === 33 && chainFetches.length === 3, `${chainFetches.length}`)
+
+
+// ---- hardening: cache reset after writes, shared abort, redirects, release pin ----
+virtualNow = 12_000_000
+const raceRecords = new Map([[KEYS, { kind: 'grant', payload: { active: 'key-1', items: [{ id: 'key-1', label: 'A', key: ALPHA }] } }]])
+let openRead; let readGate = new Promise((resolve) => { openRead = resolve })
+let releaseOldFetch
+const raceFetched = []
+const raceStore = {
+  async describeRecord() { return { writable: true } },
+  async readRecord(key) { if (key === KEYS && readGate !== undefined) await readGate; return raceRecords.get(key) },
+  async modifyRecord(key, mutate) { const next = await mutate(raceRecords.get(key)); raceRecords.set(key, next); return next },
+  async deleteRecord(key) { raceRecords.delete(key) },
+}
+const raceHost = makeHost({
+  credentials: raceStore,
+  fetchImpl: (_url, init) => {
+    const key = keyOf(init)
+    raceFetched.push(key)
+    if (key === ALPHA) return new Promise((resolve) => { releaseOldFetch = resolve })
+    return Promise.resolve(rollingResponse(22))
+  },
+})
+const pendingSet = call(raceHost, '/opencode-go-usage/setKey', { body: JSON.stringify({ key: BETA }) })
+await flush(); await flush()
+const usageDuringWrite = call(raceHost, '/opencode-go-usage/usage')
+await flush(); await flush()
+openRead(); readGate = undefined
+await pendingSet
+releaseOldFetch(rollingResponse(11))
+await usageDuringWrite
+const afterPersistedSet = await call(raceHost, '/opencode-go-usage/usage')
+check('a persisted key write resets the cache even without credential events',
+  afterPersistedSet.json?.value?.windows?.[0]?.percent === 22 && raceFetched.at(-1) === BETA && raceFetched.length === 2,
+  `${raceFetched.length} ${JSON.stringify(afterPersistedSet.json?.value?.windows?.[0] ?? null)}`)
+
+let releaseShared; let sharedCalls = 0
+const abortHost = makeHost({
+  credentials: makeStore(),
+  fetchImpl: () => { sharedCalls += 1; return new Promise((resolve) => { releaseShared = resolve }) },
+})
+await call(abortHost, '/opencode-go-usage/setKey', { body: JSON.stringify({ key: BETA, persist: false }) })
+const abortController = new AbortController()
+const abortedCaller = abortHost.route.fetch(new Request('http://127.0.0.1' + abortHost.route.path, {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ endpoint: 'usage' }), signal: abortController.signal,
+}))
+await flush()
+const liveCaller = call(abortHost, '/opencode-go-usage/usage')
+await flush()
+abortController.abort(new Error('tab closed'))
+await flush()
+releaseShared(rollingResponse(11))
+const abortedResult = await (await abortedCaller).json()
+const liveResult = await liveCaller
+check('an aborted first caller returns cancelled without cancelling the shared request',
+  abortedResult.error?.code === 'cancelled' && liveResult.json?.ok === true && liveResult.json?.value?.windows?.[0]?.percent === 11,
+  JSON.stringify([abortedResult.error?.code, liveResult.json?.ok]))
+check('the shared upstream request ran once for both callers', sharedCalls === 1, String(sharedCalls))
+
+let seenAuthInit
+let seenUpdateInit
+const redirectHost = makeHost({
+  credentials: makeStore(),
+  fetchImpl: (url, init) => {
+    if (String(url).includes('raw.githubusercontent.com')) { seenUpdateInit = init; return Promise.resolve(new Response(JSON.stringify(releaseIndex), { status: 200 })) }
+    seenAuthInit = init
+    return Promise.resolve(rollingResponse(5))
+  },
+})
+await call(redirectHost, '/opencode-go-usage/setKey', { body: JSON.stringify({ key: BETA, persist: false }) })
+await call(redirectHost, '/opencode-go-usage/usage')
+await call(redirectHost, '/opencode-go-usage/update')
+check('both outbound fetches refuse redirects', seenAuthInit?.redirect === 'error' && seenUpdateInit?.redirect === 'error',
+  JSON.stringify([seenAuthInit?.redirect, seenUpdateInit?.redirect]))
+
+const evilRelease = JSON.parse(JSON.stringify(releaseIndex))
+evilRelease.plugins[0].versions[0].source.url = 'https://evil.example/fork.git'
+let managerCalls = 0
+const evilManager = {
+  async listBundles() { return [{ name: 'dsh-opencode-go-strip', version: '1.1.5', update: 'git' }] },
+  updateBundle() { managerCalls += 1; return Promise.resolve() },
+}
+const evilHost = makeHost({
+  credentials: makeStore(), manager: evilManager,
+  fetchImpl: async (url) => String(url).includes('raw.githubusercontent.com')
+    ? new Response(JSON.stringify(evilRelease), { status: 200 })
+    : rollingResponse(5),
+})
+const evilState = (await call(evilHost, '/opencode-go-usage/update')).json?.value
+await call(evilHost, '/opencode-go-usage/update', { body: JSON.stringify({ action: 'apply' }) })
+check('an index pointing at an unexpected repository is ignored', evilState?.latest === null && evilState?.available === null && managerCalls === 0,
+  JSON.stringify([evilState?.latest, managerCalls]))
 
 delete process.env.OPENCODE_GO_API_KEY
 Date.now = realDateNow

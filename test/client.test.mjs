@@ -64,7 +64,8 @@ const findAll = (node, predicate, out = []) => { walk(node, (candidate) => { if 
 /**
  * Render one state. `useStateAt` overrides the initial value of a hook slot:
  * 0 snapshot, 1 expanded, 3 key info, 9 placement, 10 label draft, 11 key menu,
- * 12 hover tooltip, 13 armed delete, 14 update state (15 is the countdown clock).
+ * 12 hover tooltip, 13 armed delete, 14 update state (15 is the countdown clock),
+ * 16 is the editing target id.
  */
 function render({ useStateAt = {}, lastGood } = {}) {
   let stateIndex = 0

@@ -808,6 +808,10 @@ window.__ModuleLoader__.load({
         const [update, setUpdate] = React.useState(null)
         // Declared after `expanded` so the paused-clock read is initialised.
         const now = useClock(expanded ? CLOCK_MS : 0)
+        // Which saved key the form replaces; undefined means a new key is appended.
+        // Declared after useClock so the existing slot map (15 = countdown clock)
+        // stays stable for the client test shim; editingId is slot 16.
+        const [editingId, setEditingId] = React.useState(undefined)
         const lastGoodRef = React.useRef(undefined)
         const keySourceRef = React.useRef(undefined)
         const keyInfoRef = React.useRef(null)
@@ -967,6 +971,9 @@ window.__ModuleLoader__.load({
             if (pop !== null && event.target instanceof Node && pop.contains(event.target)) return
             setExpanded(false)
             setEditingKey(false)
+            setEditingId(undefined)
+            setDraft('')
+            setLabelDraft('')
             setSaveError(null)
           }
           document.addEventListener('pointerdown', onPointerDown, true)
@@ -1015,12 +1022,13 @@ window.__ModuleLoader__.load({
           try {
             const payload = { key: value, persist: !memoryOnly && !forceMemory }
             if (labelDraft.trim() !== '') payload.label = labelDraft.trim()
-            if (activeItem !== undefined) payload.id = activeItem.id
+            if (editingId !== undefined) payload.id = editingId
             const info = await callHost('setKey', payload)
             setKeyInfo(info)
             setDraft('')
             setLabelDraft('')
             setEditingKey(false)
+            setEditingId(undefined)
             refreshRef.current()
           } catch (error) {
             setSaveError(error?.code ?? 'save-failed')
@@ -1036,6 +1044,9 @@ window.__ModuleLoader__.load({
             const info = await callHost('clearKey', keyInfo?.activeId ? { id: keyInfo.activeId } : {})
             setKeyInfo(info)
             setEditingKey(false)
+            setEditingId(undefined)
+            setDraft('')
+            setLabelDraft('')
             setMenuOpen(false)
             refreshRef.current()
           } catch (error) {
@@ -1107,7 +1118,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'ocg-btn',
-              onClick: () => { setEditingKey(false); setDraft(''); setSaveError(null) },
+              onClick: () => { setEditingKey(false); setEditingId(undefined); setDraft(''); setLabelDraft(''); setSaveError(null) },
             }, t('panel.cancel')),
             forceMemory
               ? null
@@ -1311,7 +1322,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'ocg-menu-item ocg-menu-add',
               disabled: saving,
-              onClick: () => { setMenuOpen(false); setEditingKey(true); setSaveError(null) },
+              onClick: () => { setMenuOpen(false); setEditingId(undefined); setDraft(''); setLabelDraft(''); setEditingKey(true); setSaveError(null) },
             }, h('span', { className: 'ocg-menu-label' }, t('panel.addKey'))))
           : null
 
@@ -1353,7 +1364,7 @@ window.__ModuleLoader__.load({
               : h('button', {
                 type: 'button',
                 className: 'ocg-btn',
-                onClick: () => { setEditingKey((open) => !open); setSaveError(null) },
+                onClick: () => { setEditingId(activeItem?.id); setEditingKey((open) => !open); setSaveError(null) },
               }, keyInfo?.configured === true ? t('panel.changeShort') : t('panel.setKey'))),
           keyMenu)
 
@@ -1415,7 +1426,9 @@ window.__ModuleLoader__.load({
           if (event.key !== 'Escape') return
           if (editingKey) {
             setEditingKey(false)
+            setEditingId(undefined)
             setDraft('')
+            setLabelDraft('')
             setSaveError(null)
             return
           }

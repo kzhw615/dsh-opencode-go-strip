@@ -60,7 +60,7 @@ range refuses the bundle instead of accepting a version whose APIs it does not s
 
 ## Updates
 
-The popover shows the running version beside the update stamp. When the published
+The popover shows the running version in the update stamp's tooltip. When the published
 index names a newer one, an **Update** button appears next to it: pressing it asks
 DSH's plugin manager to replace the bundle with the commit that index pins, which
 is the same atomic remove-and-install the plugin panel performs, and the strip
@@ -86,8 +86,10 @@ npm run release minor     # or patch / major; --dry-run prints the plan
 That bumps the version, runs the tests, commits, regenerates `plugin-index.json`
 pinned to that commit, commits the index, tags, and pushes — in that order,
 because the index must point at a commit that already carries the new version.
-`test/index.test.mjs` fails when the index disagrees with `package.json`, so a
-forgotten regeneration cannot be pushed.
+`test/index.test.mjs` fails when the index disagrees with `package.json` or with
+the manifest at the pinned commit, so a forgotten regeneration cannot be pushed.
+It compares against the latest release, not against unreleased HEAD: cut a
+release for every user-visible change.
 
 ## Configure the key
 
@@ -132,7 +134,7 @@ opens the input form directly.
 - One more request leaves the machine, without any credential: the update check
   reads this repository's `plugin-index.json` from `raw.githubusercontent.com`
   once on start and then about every ten minutes (the Host caches it for ten
-  minutes). It only ever reads a version and a commit SHA.
+  minutes). It only ever reads a version, a commit SHA, and the repository URL.
 - Revoke by rotating the key in the OpenCode console, or **Clear** it in the popover.
 
 ## Data and refresh behaviour
@@ -160,8 +162,8 @@ npm run check    # node --check on both halves
 
 `test/guards.test.mjs` asserts the invariants that are easy to break by hand: every
 class the component renders has a base style rule, the stylesheet only uses host
-tokens, the plugin never logs or returns the key, and exactly one outbound endpoint
-exists. `test/host.test.mjs` drives the real HTTP handler with a stubbed `fetch`.
+tokens, the plugin never logs or returns the key, and exactly two outbound endpoints
+exist: the usage API and the update-index read. `test/host.test.mjs` drives the real HTTP handler with a stubbed `fetch`.
 `test/client.test.mjs` renders the strip and popover with a small React shim.
 
 ## Notes for maintainers
@@ -239,7 +241,7 @@ bundle，而不是加载它不支持的 API。
 
 ### 更新
 
-浮层右上角会显示当前版本（跟在「更新于 …」后面）。当发布索引里有更新版本时，旁边会出现
+浮层右上角的「更新于 …」悬停提示会显示当前版本。当发布索引里有更新版本时，旁边会出现
 「更新 x.y.z」按钮：点一下就交给 DSH 的插件管理器，用索引里钉住的那个 commit 原子地
 卸载并重装，细条随之换成新代码。
 
@@ -260,7 +262,7 @@ npm run release minor     # 或 patch / major；加 --dry-run 只打印计划
 
 这个脚本按顺序做：升版本 → 跑测试 → 提交 → 按新 commit 重新生成 `plugin-index.json` →
 提交索引 → 打 tag → 推送。顺序不能反：索引必须指向"已经带上新版本号"的那个 commit。
-`test/index.test.mjs` 会在索引与 `package.json` 不一致时报错，忘记重新生成就推不出去。
+`test/index.test.mjs` 会在索引与 `package.json` 或所钉提交的清单不一致时报错，忘记重新生成就推不出去。它只对照最近一次发布，不检查未发布 HEAD；每个用户可见改动都应走一次 `npm run release`。
 
 ### 安全
 

@@ -348,6 +348,7 @@ export function apply(ctx) {
         method: 'GET',
         headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
         signal: effective,
+        redirect: 'error',
       })
       if (response.status === 401 || response.status === 403) {
         return fail('unauthorized', 'The OpenCode Go API key was rejected (HTTP 401).')
@@ -399,17 +400,21 @@ export function apply(ctx) {
         method: 'GET',
         headers: { accept: 'application/json' },
         signal: deadline.signal,
+        redirect: 'error',
       })
       if (!response.ok) return undefined
       const body = await response.json()
       const entry = Array.isArray(body?.plugins) ? body.plugins[0] : undefined
       const version = Array.isArray(entry?.versions) ? entry.versions[0] : undefined
       if (version === undefined || typeof version.version !== 'string') return undefined
-      const result = {
-        version: version.version,
-        commit: version.source?.type === 'git' ? version.source.commit : undefined,
-        url: version.source?.type === 'git' ? version.source.url : undefined,
-      }
+      const commit = version.source?.type === 'git' ? version.source.commit : undefined
+      const url = version.source?.type === 'git' ? version.source.url : undefined
+      // The index is a self-update trust anchor: never hand an unexpected repository or a
+      // malformed commit to the plugin manager, even if the index host is compromised.
+      const validCommit = typeof commit === 'string' && /^[0-9a-f]{40}$/.test(commit)
+      const validRepo = typeof url === 'string' && /^https:\/\/github\.com\/kzhw615\/dsh-opencode-go-strip(?:\.git)?\/?$/.test(url)
+      if (!validCommit || !validRepo) return undefined
+      const result = { version: version.version, commit, url }
       cache.update = result
       cache.updateAt = Date.now()
       return result
@@ -500,20 +505,42 @@ export function apply(ctx) {
     return ok({ ...state, started: true })
   }
 
+  /** Wait for a shared promise, but stop waiting when this caller goes away. */
+  function whenAborted(promise, signal) {
+    if (signal === undefined) return promise.then((value) => ({ aborted: false, value }))
+    if (signal.aborted) return Promise.resolve({ aborted: true })
+    return new Promise((resolve) => {
+      const onAbort = () => resolve({ aborted: true })
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then((value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve({ aborted: false, value })
+      }, (error) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve({ aborted: false, error })
+      })
+    })
+  }
+
   async function loadUsage(force, signal) {
     const now = Date.now()
     if (force !== true && cache.result !== undefined) {
       const ttl = cache.result.ok === true ? SUCCESS_TTL_MS : FAILURE_TTL_MS
       if (now - cache.at < ttl) return cache.result
     }
-    if (cache.inflight !== undefined) return cache.inflight
+    if (cache.inflight !== undefined) {
+      return whenAborted(cache.inflight, signal).then((outcome) =>
+        outcome.aborted ? fail('cancelled', 'The usage request was cancelled.') : outcome.value)
+    }
     const generation = cache.generation
     const pending = (async () => {
       const resolved = await resolveKey()
       if (resolved === undefined) {
         return fail('no-key', 'No OpenCode Go API key is configured.', {})
       }
-      const result = await requestUsage(resolved.key, signal)
+      // The shared request keeps running even if its first caller goes away, so a
+      // second waiter with its own live connection still receives the answer.
+      const result = await requestUsage(resolved.key, undefined)
       if (result.ok === true) result.value.keySource = resolved.source
       return result
     })()
@@ -522,7 +549,10 @@ export function apply(ctx) {
     // occupy the new generation's inflight slot.
     if (generation === cache.generation) cache.inflight = pending
     try {
-      const result = await pending
+      const outcome = await whenAborted(pending, signal)
+      if (outcome.aborted) return fail('cancelled', 'The usage request was cancelled.')
+      if (outcome.error !== undefined) throw outcome.error
+      const result = outcome.value
       // A caller that went away says nothing about the key or the service, so it
       // must not poison the next reader for the failure TTL. A reset likewise
       // retires this request: its answer may still return to its caller, but it
@@ -564,6 +594,9 @@ export function apply(ctx) {
       items.push({ id: activeId, label: label !== '' ? label : `Key ${index}`, key: value })
     }
     const failure = await writeKeyState(items, activeId)
+    // Also retire anything that started during the await; the credential event does
+    // this in DSH today, but a store without events must not leave the old key cached.
+    resetCache()
     if (failure !== undefined) return fail(failure, 'The key could not be saved.')
     memoryKey = undefined
     return ok(await describeKey())
@@ -581,6 +614,7 @@ export function apply(ctx) {
     if (!state.stored.some((item) => item.id === id)) return fail('unknown-key', 'That key is no longer saved.')
     memoryKey = undefined
     const failure = await writeKeyState(state.stored, id)
+    resetCache()
     if (failure !== undefined) return fail(failure, 'The active key could not be saved.')
     return ok(await describeKey())
   }
@@ -601,6 +635,8 @@ export function apply(ctx) {
           await credentials.deleteRecord(LEGACY_KEY_RECORD)
         } catch (error) {
           return fail('save-failed', error instanceof Error ? error.message : String(error))
+        } finally {
+          resetCache()
         }
       }
       return ok(await describeKey())
@@ -610,6 +646,7 @@ export function apply(ctx) {
     if (items.length === state.stored.length) return fail('unknown-key', 'That key is not saved.')
     const activeId = state.activeId === id ? (items[0]?.id ?? null) : state.activeId
     const failure = await writeKeyState(items, activeId)
+    resetCache()
     if (failure !== undefined) return fail(failure, 'The key could not be removed.')
     return ok(await describeKey())
   }
